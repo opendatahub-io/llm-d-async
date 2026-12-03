@@ -636,36 +636,32 @@ func setupClients() {
 
 	ginkgo.By("Waiting for Prometheus to be ready")
 	gomega.Eventually(func(g gomega.Gomega) {
-		resp, err := http.Get(promURL + "/-/ready")
+		statusCode, err := probeHTTPGet(promURL+"/-/ready", 3*time.Second)
 		g.Expect(err).NotTo(gomega.HaveOccurred())
-		defer resp.Body.Close() //nolint:errcheck
-		g.Expect(resp.StatusCode).To(gomega.Equal(http.StatusOK))
+		g.Expect(statusCode).To(gomega.Equal(http.StatusOK))
 	}, 60*time.Second, 2*time.Second).Should(gomega.Succeed())
 
 	ginkgo.By("Waiting for sim to be ready")
 	gomega.Eventually(func(g gomega.Gomega) {
-		resp, err := http.Get(simAdminURL + "/metrics")
+		statusCode, err := probeHTTPGet(simAdminURL+"/metrics", 3*time.Second)
 		g.Expect(err).NotTo(gomega.HaveOccurred())
-		defer resp.Body.Close() //nolint:errcheck
-		g.Expect(resp.StatusCode).To(gomega.Equal(http.StatusOK))
+		g.Expect(statusCode).To(gomega.Equal(http.StatusOK))
 	}, 60*time.Second, 2*time.Second).Should(gomega.Succeed())
 
 	if !multiReplicaOnly {
 		ginkgo.By("Waiting for Jaeger to be ready")
 		gomega.Eventually(func(g gomega.Gomega) {
-			resp, err := http.Get(jaegerURL + "/")
+			statusCode, err := probeHTTPGet(jaegerURL+"/", 3*time.Second)
 			g.Expect(err).NotTo(gomega.HaveOccurred())
-			defer resp.Body.Close() //nolint:errcheck
-			g.Expect(resp.StatusCode).To(gomega.Equal(http.StatusOK))
+			g.Expect(statusCode).To(gomega.Equal(http.StatusOK))
 		}, 60*time.Second, 2*time.Second).Should(gomega.Succeed())
 	}
 
 	ginkgo.By("Waiting for Envoy to be ready")
 	gomega.Eventually(func(g gomega.Gomega) {
-		resp, err := http.Get(envoyURL + "/v1/completions")
+		statusCode, err := probeHTTPGet(envoyURL+"/v1/completions", 10*time.Second)
 		g.Expect(err).NotTo(gomega.HaveOccurred())
-		defer resp.Body.Close() //nolint:errcheck
-		g.Expect(resp.StatusCode).To(gomega.BeNumerically("<", 500))
+		g.Expect(statusCode).To(gomega.BeNumerically("<", 500))
 	}, 60*time.Second, 2*time.Second).Should(gomega.Succeed())
 }
 
@@ -812,9 +808,16 @@ func doRedeployEPPWithFlowControl() {
 	}, 60*time.Second, 2*time.Second).Should(gomega.Succeed())
 }
 
+// Raise kubelet's containerLogMaxSize from the 10Mi default so llm-sim
+// (--log-http logs every /metrics scrape at ~10Mi per 4m) does not rotate
+// 0.log out from under kubectl logs assertions mid-suite.
 const kindClusterConfig = `
 kind: Cluster
 apiVersion: kind.x-k8s.io/v1alpha4
+kubeadmConfigPatches:
+- |
+  kind: KubeletConfiguration
+  containerLogMaxSize: "200Mi"
 nodes:
 - role: control-plane
   extraPortMappings:
