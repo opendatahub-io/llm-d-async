@@ -101,6 +101,7 @@ endpoint. For PostgreSQL without TLS, use `sslmode=disable`.
 |------|---------|-------------|
 | `v` | `2` | Log level verbosity. |
 | `zap-*` | — | Standard controller-runtime zap flags (`zap-devel`, `zap-encoder`, `zap-log-level`, `zap-stacktrace-level`, `zap-time-encoding`). |
+| `otel-json-logs` | `false` | Write logs to stdout as OpenTelemetry JSON records instead of the `zap-encoder` format. See [OpenTelemetry JSON Logs](observability.md#opentelemetry-json-logs). |
 
 > **Deprecated:** The per-backend flags — `--message-queue-impl`, `--redis.url`, `--redis.*`, `--redis.ss.*`, `--pubsub.*`, `--redis-tracing`, and `--request-merge-policy-config` — still work for backwards compatibility but are deprecated. When used, the processor logs a warning and translates them into the transport config. `--transport`/`--transport-config` take precedence when both are set. The legacy flags are documented per backend under [Implementations](transports.md#implementations).
 
@@ -127,3 +128,4 @@ When using multiple queues or topics, the worker capacities and pool-level gates
 - `workers` (required): Number of concurrent workers dedicated to this pool. Must be positive.
 - `gate_type` (optional): The type of dispatch gate to apply to the pool (e.g. `local-max-concurrency`, `prometheus-saturation`, `response-feedback`).
 - `gate_params` (optional): Key-value parameters configuring the gate.
+- `deadline_scaling` (optional): **Experimental.** Publishes `llm_d_async_async_pool_deadline_required_replicas` for the pool (see [Deadline Scaling](deadline-scaling.md#worker-pools)), on the `redis-sortedset` and `sql` transports only; on other transports, or with backlog polling off, the processor logs a warning and ignores it. Fields: `throughput_rps` (items one replica finishes per second; a queue's own `deadline_scaling.throughput_rps` overrides it for that queue), `cold_start_seconds`, `max_replicas`, and optional `safety_factor` in (0, 1].
