@@ -1,0 +1,213 @@
+name: PR Build Validation
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event.action == 'synchronize' }}
+
+permissions:
+  contents: read
+
+jobs:
+  check-relevant-changes:
+    name: Check Relevant Changes
+    runs-on: ubuntu-latest
+    outputs:
+      relevant: ${{ steps.decide.outputs.relevant }}
+    steps:
+      - name: Decide relevance
+        id: decide
+        run: |
+          set -euo pipefail
+          # The resolved Konflux path-context is ./. Every checked-in file is a
+          # build, chart, test, or workflow input, so every PR is relevant.
+          echo "relevant=true" >> "$GITHUB_OUTPUT"
+
+  konflux-image-build:
+    name: Konflux Image Build and Chart Contract
+    needs: check-relevant-changes
+    if: needs.check-relevant-changes.outputs.relevant == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      IMAGE_TAG: llm-d-async:pr
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.0
+        with:
+          persist-credentials: false
+
+      - name: Install Helm
+        run: scripts/install-build-tools.sh helm
+
+      - name: Build image and validate chart flags
+        run: |
+          set -euo pipefail
+          IMAGE_TAG="$IMAGE_TAG" scripts/validate-build.sh
+
+      - name: Save image
+        run: |
+          set -euo pipefail
+          docker save "$IMAGE_TAG" | gzip > /tmp/llm-d-async-image.tar.gz
+
+      - name: Upload image
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.0
+        with:
+          name: konflux-image
+          path: /tmp/llm-d-async-image.tar.gz
+          retention-days: 1
+          if-no-files-found: error
+
+  operator-integration:
+    name: External Operator Integration (Kind)
+    needs: [check-relevant-changes, konflux-image-build]
+    if: needs.check-relevant-changes.outputs.relevant == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      OPERATOR_REPO: https://github.com/opendatahub-io/llm-d-batch-gateway-operator.git
+      OPERATOR_REF: 58610031dedc6013eec1947438af8d4fdd3156cf
+      OPERATOR_IMAGE: llm-d-batch-gateway-operator:pr
+      ASYNC_IMAGE: llm-d-async:pr
+      KIND_CLUSTER_NAME: llm-d-async-pr
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.0
+        with:
+          persist-credentials: false
+
+      - name: Download built image
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: konflux-image
+          path: /tmp
+
+      - name: Free disk space
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+          sudo apt-get clean
+          df -h
+
+      - name: Install tools
+        run: scripts/install-build-tools.sh helm kind kubectl yq
+
+      - name: Load Async image
+        run: |
+          set -euo pipefail
+          docker load < /tmp/llm-d-async-image.tar.gz
+
+      - name: Clone pinned operator
+        run: |
+          set -euo pipefail
+          git clone --depth 1 "$OPERATOR_REPO" /tmp/llm-d-batch-gateway-operator
+          git -C /tmp/llm-d-batch-gateway-operator checkout "$OPERATOR_REF"
+
+      - name: Create Kind cluster
+        run: |
+          set -euo pipefail
+          kind create cluster --name "$KIND_CLUSTER_NAME" --wait 300s
+          kind load docker-image "$ASYNC_IMAGE" --name "$KIND_CLUSTER_NAME"
+
+      - name: Prepare operator build context
+        run: |
+          set -euo pipefail
+          cd /tmp/llm-d-batch-gateway-operator
+          make sync-prefetched-charts
+
+      - name: Deploy operator and Async workload
+        run: |
+          set -euo pipefail
+          cd /tmp/llm-d-batch-gateway-operator
+          if ! KIND_CLUSTER_NAME="$KIND_CLUSTER_NAME" \
+               OPERATOR_IMG="$OPERATOR_IMAGE" \
+               ASYNC_IMG="$ASYNC_IMAGE" \
+               ./hack/dev-deploy.sh; then
+            echo "::group::Operator deployment diagnostics"
+            kubectl get pods -A -o wide || true
+            kubectl get deployments -A || true
+            kubectl get events -A --sort-by=.lastTimestamp | tail -100 || true
+            kubectl logs -n default deployment/batch-gateway-dev-async-processor --tail=200 || true
+            kubectl logs -n llm-d-batch-gateway-operator-system deployment/llm-d-batch-gateway-operator --tail=200 || true
+            echo "::endgroup::"
+            exit 1
+          fi
+
+      - name: Assert rendered Async image
+        run: |
+          set -euo pipefail
+          rendered="$(kubectl get deployment batch-gateway-dev-async-processor \
+            -n default \
+            -o jsonpath='{.spec.template.spec.containers[0].image}')"
+          if [ -z "$rendered" ]; then
+            echo "FAIL: rendered Async image is empty" >&2
+            exit 1
+          fi
+          if [ "$rendered" != "$ASYNC_IMAGE" ]; then
+            echo "FAIL: rendered image '$rendered' != PR image '$ASYNC_IMAGE'" >&2
+            exit 1
+          fi
+
+          pod="$(kubectl get pod -n default \
+            -l app.kubernetes.io/instance=batch-gateway-dev,app.kubernetes.io/name=llm-d-async \
+            -o name | head -n1)"
+          if [ -z "$pod" ]; then
+            echo "FAIL: no Async pod matched the deployment selector" >&2
+            exit 1
+          fi
+          running="$(kubectl get "$pod" -n default \
+            -o jsonpath='{.status.containerStatuses[0].image}')"
+          if [ "$running" != "$ASYNC_IMAGE" ]; then
+            echo "FAIL: running image '$running' != PR image '$ASYNC_IMAGE'" >&2
+            exit 1
+          fi
+          echo "PASS: operator rendered and ran $ASYNC_IMAGE"
+
+      - name: Cleanup Kind cluster
+        if: always()
+        run: |
+          set -euo pipefail
+          kind delete cluster --name "$KIND_CLUSTER_NAME" || true
+
+  summary:
+    name: Build Validation Summary
+    if: always()
+    needs: [check-relevant-changes, konflux-image-build, operator-integration]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Summarize validation results
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          set -euo pipefail
+          echo "$NEEDS"
+          gate="$(jq -r '."check-relevant-changes".result' <<< "$NEEDS")"
+          if [ "$gate" != "success" ]; then
+            echo "FAIL: check-relevant-changes result was '$gate'" >&2
+            exit 1
+          fi
+          relevant="$(jq -r '."check-relevant-changes".outputs."relevant"' <<< "$NEEDS")"
+          if [ "$relevant" != "true" ]; then
+            echo "FAIL: unexpected relevance result '$relevant'" >&2
+            exit 1
+          fi
+          bad="$(jq -r 'to_entries[]
+            | select(.key != "check-relevant-changes" and .key != "summary")
+            | select(.value.result != "success")
+            | "\(.key)=\(.value.result)"' <<< "$NEEDS")"
+          if [ -n "$bad" ]; then
+            echo "FAIL: unexpected job results:" >&2
+            echo "$bad"
+            exit 1
+          fi
+          echo "PASS: all validation jobs completed successfully (relevant=$relevant)"
