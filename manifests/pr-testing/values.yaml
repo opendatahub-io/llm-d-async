@@ -1,0 +1,30 @@
+# PR build-validation values. These are intentionally test-only and do not
+# point at a production inference gateway or message broker.
+ap:
+  transport: redis-pubsub
+  transportConfig:
+    queues:
+      - queue_name: request-queue
+        igw_base_url: http://example.invalid
+    urlSecret:
+      url: redis://example.invalid:6379
+  workerPools:
+    - id: default
+      workers: 1
+  transformConfig:
+    requestTransforms:
+      - name: test-transform
+        type: gcs_uri_multipart
+        parameters:
+          providers: ["test"]
+  requestMergePolicyConfig:
+    type: random-robin
+  prometheusURL: http://prometheus.example.invalid:9090
+  prometheusAuth:
+    bearerTokenFile: /tmp/prometheus-token
+    caCertFile: /tmp/prometheus-ca.crt
+  tls:
+    secretName: test-tls
+    caCertKey: ca.crt
+    certKey: tls.crt
+    keyKey: tls.key

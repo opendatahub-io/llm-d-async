@@ -13,6 +13,10 @@
 - [ ] Integration/e2e tests added/updated
 - [ ] Manual testing performed
 
+## Build Validation
+
+- [ ] Build Validation Summary passed
+
 ## Checklist
 
 - [ ] Commits are signed off (`git commit -s`) per [DCO](PR_SIGNOFF.md)
